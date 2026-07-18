@@ -1,0 +1,191 @@
+"""
+DriftLock Rule Library
+=========================
+Detection rules for common AWS IAM and S3 misconfigurations, mapped
+loosely to CIS AWS Foundations Benchmark and AWS Well-Architected
+security pillar guidance.
+
+Each rule is a function: (account_config: dict) -> list[Finding]
+"""
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Finding:
+    rule_id: str
+    title: str
+    severity: str  # Critical / High / Medium / Low
+    resource: str
+    evidence: str
+    recommendation: str
+
+
+def rule_wildcard_action_and_resource(config: dict) -> list[Finding]:
+    """IAM policy grants '*' action on '*' resource — effectively admin access."""
+    findings = []
+    for policy in config.get("iam_policies", []):
+        for stmt in policy.get("statements", []):
+            if stmt.get("effect") == "Allow":
+                actions = stmt.get("action", [])
+                resources = stmt.get("resource", [])
+                actions = [actions] if isinstance(actions, str) else actions
+                resources = [resources] if isinstance(resources, str) else resources
+                if "*" in actions and "*" in resources:
+                    findings.append(Finding(
+                        rule_id="IAM-001",
+                        title="Full admin access via wildcard action + resource",
+                        severity="Critical",
+                        resource=f"{policy['policy_name']} (attached to: {', '.join(policy.get('attached_to', []))})",
+                        evidence=f"Statement allows Action:'*' on Resource:'*'",
+                        recommendation=(
+                            "Replace wildcard grants with least-privilege permissions scoped to "
+                            "specific actions and resource ARNs. If broad access is genuinely "
+                            "required, use AWS-managed policies with defined boundaries and add "
+                            "a permissions boundary or SCP to cap blast radius."
+                        ),
+                    ))
+    return findings
+
+
+def rule_wildcard_action_only(config: dict) -> list[Finding]:
+    """IAM policy grants '*' action (any service call) even if resource is scoped."""
+    findings = []
+    for policy in config.get("iam_policies", []):
+        for stmt in policy.get("statements", []):
+            if stmt.get("effect") == "Allow":
+                actions = stmt.get("action", [])
+                resources = stmt.get("resource", [])
+                actions = [actions] if isinstance(actions, str) else actions
+                resources = [resources] if isinstance(resources, str) else resources
+                if "*" in actions and "*" not in resources:
+                    findings.append(Finding(
+                        rule_id="IAM-002",
+                        title="Wildcard action grant (any API call permitted)",
+                        severity="High",
+                        resource=f"{policy['policy_name']} (attached to: {', '.join(policy.get('attached_to', []))})",
+                        evidence=f"Statement allows Action:'*' scoped to {resources}",
+                        recommendation=(
+                            "Enumerate the specific actions actually needed rather than granting "
+                            "all API calls against the resource. Use IAM Access Analyzer's policy "
+                            "generator against real CloudTrail usage to derive a tight policy."
+                        ),
+                    ))
+    return findings
+
+
+def rule_public_s3_bucket(config: dict) -> list[Finding]:
+    """S3 bucket policy or ACL grants access to everyone or any authenticated AWS user."""
+    findings = []
+    for bucket in config.get("s3_buckets", []):
+        principal = bucket.get("policy_principal", "")
+        acl = bucket.get("acl", "")
+        if principal == "*" or acl == "public-read" or acl == "public-read-write":
+            severity = "Critical" if "write" in acl or bucket.get("policy_allows_write") else "High"
+            findings.append(Finding(
+                rule_id="S3-001",
+                title="Publicly accessible S3 bucket",
+                severity=severity,
+                resource=bucket["bucket_name"],
+                evidence=f"principal='{principal}', acl='{acl}', block_public_access={bucket.get('block_public_access')}",
+                recommendation=(
+                    "Enable S3 Block Public Access at the bucket and account level unless "
+                    "public hosting is an explicit, reviewed requirement (e.g. static website "
+                    "assets). Remove wildcard Principal entries from bucket policies and use "
+                    "presigned URLs or CloudFront OAC for controlled public delivery instead."
+                ),
+            ))
+    return findings
+
+
+def rule_unencrypted_s3_bucket(config: dict) -> list[Finding]:
+    """S3 bucket has no default encryption configured."""
+    findings = []
+    for bucket in config.get("s3_buckets", []):
+        if not bucket.get("default_encryption"):
+            findings.append(Finding(
+                rule_id="S3-002",
+                title="S3 bucket without default encryption",
+                severity="Medium",
+                resource=bucket["bucket_name"],
+                evidence="default_encryption=false",
+                recommendation=(
+                    "Enable default server-side encryption (SSE-S3 or SSE-KMS) on the bucket. "
+                    "For sensitive data, prefer SSE-KMS with a customer-managed key so access "
+                    "can be audited and revoked independently of bucket permissions."
+                ),
+            ))
+    return findings
+
+
+def rule_overly_permissive_trust_policy(config: dict) -> list[Finding]:
+    """IAM role trust policy allows any AWS account (Principal AWS: '*') to assume it."""
+    findings = []
+    for role in config.get("iam_roles", []):
+        trust = role.get("trust_policy_principal", "")
+        if trust == "*":
+            findings.append(Finding(
+                rule_id="IAM-003",
+                title="IAM role assumable by any AWS account",
+                severity="Critical",
+                resource=role["role_name"],
+                evidence="trust_policy Principal: {'AWS': '*'}",
+                recommendation=(
+                    "Scope the trust policy Principal to specific account IDs, IAM role ARNs, "
+                    "or a federated identity provider. Add an ExternalId condition for any "
+                    "cross-account trust relationships to prevent confused-deputy attacks."
+                ),
+            ))
+    return findings
+
+
+def rule_no_mfa_on_privileged_user(config: dict) -> list[Finding]:
+    """IAM user with administrative access has no MFA device registered."""
+    findings = []
+    for user in config.get("iam_users", []):
+        if user.get("is_admin") and not user.get("mfa_enabled"):
+            findings.append(Finding(
+                rule_id="IAM-004",
+                title="Privileged IAM user without MFA",
+                severity="High",
+                resource=user["user_name"],
+                evidence="is_admin=true, mfa_enabled=false",
+                recommendation=(
+                    "Enforce MFA for all IAM users with administrative or destructive permissions "
+                    "via an IAM policy condition (aws:MultiFactorAuthPresent). Prefer IAM Identity "
+                    "Center / federated SSO over long-lived IAM user credentials where possible."
+                ),
+            ))
+    return findings
+
+
+def rule_long_lived_access_key(config: dict) -> list[Finding]:
+    """IAM user access key older than 90 days without rotation."""
+    findings = []
+    for user in config.get("iam_users", []):
+        age_days = user.get("access_key_age_days", 0)
+        if age_days and age_days > 90:
+            findings.append(Finding(
+                rule_id="IAM-005",
+                title="Access key not rotated in over 90 days",
+                severity="Medium",
+                resource=user["user_name"],
+                evidence=f"access_key_age_days={age_days}",
+                recommendation=(
+                    "Rotate access keys at minimum every 90 days, or eliminate long-lived keys "
+                    "entirely in favor of IAM roles with temporary credentials (STS) for "
+                    "programmatic access."
+                ),
+            ))
+    return findings
+
+
+ALL_RULES = [
+    rule_wildcard_action_and_resource,
+    rule_wildcard_action_only,
+    rule_public_s3_bucket,
+    rule_unencrypted_s3_bucket,
+    rule_overly_permissive_trust_policy,
+    rule_no_mfa_on_privileged_user,
+    rule_long_lived_access_key,
+]

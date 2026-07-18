@@ -1,0 +1,36 @@
+{
+  "account_name": "demo-hardened-account",
+  "iam_policies": [
+    {
+      "policy_name": "DataPipelineReadWriteScoped",
+      "attached_to": ["role/data-pipeline"],
+      "statements": [
+        {"effect": "Allow", "action": ["s3:GetObject", "s3:PutObject"], "resource": ["arn:aws:s3:::analytics-input-prod/*"]}
+      ]
+    }
+  ],
+  "iam_roles": [
+    {
+      "role_name": "cross-account-integration-role",
+      "trust_policy_principal": "arn:aws:iam::987654321000:root"
+    }
+  ],
+  "iam_users": [
+    {
+      "user_name": "admin-khi",
+      "is_admin": true,
+      "mfa_enabled": true,
+      "access_key_age_days": 12
+    }
+  ],
+  "s3_buckets": [
+    {
+      "bucket_name": "analytics-input-prod",
+      "acl": "private",
+      "policy_principal": "",
+      "policy_allows_write": false,
+      "block_public_access": true,
+      "default_encryption": true
+    }
+  ]
+}
